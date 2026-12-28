@@ -1,63 +1,19 @@
 {
-
-Copy path
-name
-:
-"solana-trading-bot"
-
-Copy path
-version
-:
-"1.1.0"
-
-Copy path
-description
-:
-"Multi-strategy comparative trading bot"
-
-Copy path
-main
-:
-"index.js"
-
-Copy path
-
-scripts
-:
-{
-
-Copy path
-start
-:
-"node index.js"
-
-Copy path
-dev
-:
-"node --watch index.js"
-
-Copy path
-healthcheck
-:
-"node -e "fetch('http://127.0.0.1:' + (process.env.PORT || 3000) + '/health').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))""
-
-Copy path
-
-dependencies
-:
-{
-
-Copy path
-@solana/web3.js
-:
-"^1.95.0"
-
-Copy path
-dotenv
-:
-"^16.4.5"
-
-Copy path
-express
-:
-"^4.19.2"
+  "name": "solana-trading-bot",
+  "version": "1.1.0",
+  "description": "Multi-strategy comparative trading bot",
+  "main": "index.js",
+  "engines": {
+    "node": ">=18"
+  },
+  "scripts": {
+    "start": "node index.js",
+    "dev": "node --watch index.js",
+    "healthcheck": "node -e \"fetch('http://127.0.0.1:' + (process.env.PORT || 3000) + '/health').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))\""
+  },
+  "dependencies": {
+    "@solana/web3.js": "^1.95.0",
+    "dotenv": "^16.4.5",
+    "express": "^4.19.2"
+  }
+}
