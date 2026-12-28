@@ -58,7 +58,21 @@ function loadState() {
       };
     }
     if (Array.isArray(raw.activeStrategies) && raw.activeStrategies.length > 0) {
-      activeStrategies = raw.activeStrategies;
+      const defaultsById = new Map(DEFAULT_STRATEGIES.map((s) => [s.id, s]));
+      activeStrategies = raw.activeStrategies.map((saved) => {
+        const base = defaultsById.get(saved.id) || {};
+        return {
+          ...structuredClone(base),
+          ...saved,
+          stats: {
+            totalTrades: 0,
+            wins: 0,
+            totalPnlPct: 0,
+            ...(base.stats || {}),
+            ...(saved.stats || {})
+          }
+        };
+      });
     }
     console.log(`[State] Loaded persisted state from ${STATE_FILE}`);
   } catch (err) {
@@ -132,7 +146,11 @@ async function executeJupiterSwapV2({ inputMint, outputMint, amountRaw }) {
   }
   const order = await orderRes.json();
   if (!order.transaction) {
-    throw new Error('Jupiter /order returned no transaction payload');
+    const details = order.errorCode || order.errorMessage || order.error || JSON.stringify(order);
+    throw new Error(`Jupiter /order returned no transaction payload (${details})`);
+  }
+  if (!order.requestId) {
+    throw new Error('Jupiter /order returned no requestId');
   }
 
   const tx = VersionedTransaction.deserialize(Buffer.from(order.transaction, 'base64'));
@@ -175,10 +193,16 @@ async function openStrategyPosition(strat, direction, currentPrice) {
   );
 
   if (LIVE_SWAP_ENABLED && process.env.INPUT_MINT && process.env.OUTPUT_MINT && process.env.SWAP_AMOUNT_RAW) {
+    if (direction === 'SHORT') {
+      console.warn(
+        `[${strat.id}] Skipping live Jupiter swap for SHORT: spot swaps do not open leveraged short positions.`
+      );
+      return;
+    }
     try {
       const result = await executeJupiterSwapV2({
-        inputMint: direction === 'LONG' ? process.env.INPUT_MINT : process.env.OUTPUT_MINT,
-        outputMint: direction === 'LONG' ? process.env.OUTPUT_MINT : process.env.INPUT_MINT,
+        inputMint: process.env.INPUT_MINT,
+        outputMint: process.env.OUTPUT_MINT,
         amountRaw: process.env.SWAP_AMOUNT_RAW
       });
       console.log(`[${strat.id}] Jupiter execution response:`, result);
