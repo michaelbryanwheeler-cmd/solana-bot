@@ -1,4 +1,4 @@
-  require('dotenv').config();
+require('dotenv').config();
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
@@ -14,38 +14,27 @@ const WEBHOOK_SECRET = process.env.WEBHOOK_SECRET || '';
 const LIVE_SWAP_ENABLED = process.env.LIVE_SWAP_ENABLED === 'true';
 const JUPITER_API_KEY = process.env.JUPITER_API_KEY || '';
 const STATE_FILE = process.env.STATE_FILE || path.join(__dirname, 'data', 'bot-state.json');
+const REQUIRED_CONSECUTIVE_SIGNALS = 3;
 
 const connection = new Connection(HELIUS_RPC_URL, 'confirmed');
 
-const DEFAULT_STRATEGIES = [
-  {
-    id: 'Strat_A_20x',
-    leverage: 20,
-    initialStopPct: 0.20,
-    trailActivationPct: 0.30,
-    trailLockOffsetPct: 0.10,
-    isPositionOpen: false,
-    position: null,
-    stats: { totalTrades: 0, wins: 0, totalPnlPct: 0 }
-  },
-  {
-    id: 'Strat_B_30x',
-    leverage: 30,
-    initialStopPct: 0.30,
-    trailActivationPct: 0.40,
-    trailLockOffsetPct: 0.10,
-    isPositionOpen: false,
-    position: null,
-    stats: { totalTrades: 0, wins: 0, totalPnlPct: 0 }
-  }
-];
+const DEFAULT_STRATEGY = {
+  id: 'Strat_A_20x',
+  leverage: 20,
+  initialStopPct: 0.20,
+  trailActivationPct: 0.30,
+  trailLockOffsetPct: 0.10,
+  isPositionOpen: false,
+  position: null,
+  stats: { totalTrades: 0, wins: 0, totalPnlPct: 0 }
+};
 
 let signalState = {
   consecutiveBuyCount: 0,
   consecutiveSellCount: 0
 };
 
-let activeStrategies = structuredClone(DEFAULT_STRATEGIES);
+let strategy = structuredClone(DEFAULT_STRATEGY);
 
 function loadState() {
   try {
@@ -57,22 +46,23 @@ function loadState() {
         consecutiveSellCount: Number(raw.signalState.consecutiveSellCount) || 0
       };
     }
-    if (Array.isArray(raw.activeStrategies) && raw.activeStrategies.length > 0) {
-      const defaultsById = new Map(DEFAULT_STRATEGIES.map((s) => [s.id, s]));
-      activeStrategies = raw.activeStrategies.map((saved) => {
-        const base = defaultsById.get(saved.id) || {};
-        return {
-          ...structuredClone(base),
-          ...saved,
-          stats: {
-            totalTrades: 0,
-            wins: 0,
-            totalPnlPct: 0,
-            ...(base.stats || {}),
-            ...(saved.stats || {})
-          }
-        };
-      });
+
+    const savedStrategy =
+      raw.strategy ||
+      (Array.isArray(raw.activeStrategies)
+        ? raw.activeStrategies.find((s) => s.id === 'Strat_A_20x') || raw.activeStrategies[0]
+        : null);
+
+    if (savedStrategy && typeof savedStrategy === 'object') {
+      strategy = {
+        ...structuredClone(DEFAULT_STRATEGY),
+        ...savedStrategy,
+        id: 'Strat_A_20x',
+        stats: {
+          ...DEFAULT_STRATEGY.stats,
+          ...(savedStrategy.stats || {})
+        }
+      };
     }
     console.log(`[State] Loaded persisted state from ${STATE_FILE}`);
   } catch (err) {
@@ -86,7 +76,7 @@ function saveState() {
     const tmpFile = `${STATE_FILE}.tmp`;
     fs.writeFileSync(
       tmpFile,
-      JSON.stringify({ signalState, activeStrategies, updatedAt: new Date().toISOString() }, null, 2)
+      JSON.stringify({ signalState, strategy, updatedAt: new Date().toISOString() }, null, 2)
     );
     fs.renameSync(tmpFile, STATE_FILE);
   } catch (err) {
@@ -232,49 +222,46 @@ function closeStrategyPosition(strat, exitPrice, reason) {
   strat.position = null;
 }
 
-function evaluateTrailingStops(currentPrice) {
+function evaluateTrailingStops(strat, currentPrice) {
+  if (!strat.isPositionOpen || !strat.position) return false;
+  const pos = strat.position;
   let changed = false;
 
-  for (const strat of activeStrategies) {
-    if (!strat.isPositionOpen || !strat.position) continue;
-    const pos = strat.position;
+  if (pos.type === 'LONG') {
+    pos.highestPriceSeen = Math.max(pos.highestPriceSeen, currentPrice);
+    const gainRatio = (pos.highestPriceSeen - pos.entryPrice) / pos.entryPrice;
+    const leveragedGainPct = gainRatio * strat.leverage;
 
-    if (pos.type === 'LONG') {
-      pos.highestPriceSeen = Math.max(pos.highestPriceSeen, currentPrice);
-      const gainRatio = (pos.highestPriceSeen - pos.entryPrice) / pos.entryPrice;
-      const leveragedGainPct = gainRatio * strat.leverage;
-
-      if (leveragedGainPct >= strat.trailActivationPct) {
-        const lockRatio = Math.max(0, (leveragedGainPct - strat.trailLockOffsetPct) / strat.leverage);
-        const candidateStop = pos.entryPrice * (1 + lockRatio);
-        if (candidateStop > pos.currentStopLoss) {
-          pos.currentStopLoss = candidateStop;
-          changed = true;
-        }
-      }
-
-      if (currentPrice <= pos.currentStopLoss) {
-        closeStrategyPosition(strat, currentPrice, 'TRAILING_OR_INITIAL_STOP');
+    if (leveragedGainPct >= strat.trailActivationPct) {
+      const lockRatio = Math.max(0, (leveragedGainPct - strat.trailLockOffsetPct) / strat.leverage);
+      const candidateStop = pos.entryPrice * (1 + lockRatio);
+      if (candidateStop > pos.currentStopLoss) {
+        pos.currentStopLoss = candidateStop;
         changed = true;
       }
-    } else {
-      pos.lowestPriceSeen = Math.min(pos.lowestPriceSeen, currentPrice);
-      const gainRatio = (pos.entryPrice - pos.lowestPriceSeen) / pos.entryPrice;
-      const leveragedGainPct = gainRatio * strat.leverage;
+    }
 
-      if (leveragedGainPct >= strat.trailActivationPct) {
-        const lockRatio = Math.max(0, (leveragedGainPct - strat.trailLockOffsetPct) / strat.leverage);
-        const candidateStop = pos.entryPrice * (1 - lockRatio);
-        if (candidateStop < pos.currentStopLoss) {
-          pos.currentStopLoss = candidateStop;
-          changed = true;
-        }
-      }
+    if (currentPrice <= pos.currentStopLoss) {
+      closeStrategyPosition(strat, currentPrice, 'TRAILING_OR_INITIAL_STOP');
+      changed = true;
+    }
+  } else {
+    pos.lowestPriceSeen = Math.min(pos.lowestPriceSeen, currentPrice);
+    const gainRatio = (pos.entryPrice - pos.lowestPriceSeen) / pos.entryPrice;
+    const leveragedGainPct = gainRatio * strat.leverage;
 
-      if (currentPrice >= pos.currentStopLoss) {
-        closeStrategyPosition(strat, currentPrice, 'TRAILING_OR_INITIAL_STOP');
+    if (leveragedGainPct >= strat.trailActivationPct) {
+      const lockRatio = Math.max(0, (leveragedGainPct - strat.trailLockOffsetPct) / strat.leverage);
+      const candidateStop = pos.entryPrice * (1 - lockRatio);
+      if (candidateStop < pos.currentStopLoss) {
+        pos.currentStopLoss = candidateStop;
         changed = true;
       }
+    }
+
+    if (currentPrice >= pos.currentStopLoss) {
+      closeStrategyPosition(strat, currentPrice, 'TRAILING_OR_INITIAL_STOP');
+      changed = true;
     }
   }
 
@@ -297,12 +284,13 @@ app.get('/health', async (_req, res) => {
       ok: true,
       slot,
       liveSwapEnabled: LIVE_SWAP_ENABLED,
+      requiredConsecutiveSignals: REQUIRED_CONSECUTIVE_SIGNALS,
       stateFile: STATE_FILE,
-      strategies: activeStrategies.map((s) => ({
-        id: s.id,
-        isPositionOpen: s.isPositionOpen,
-        stats: s.stats
-      }))
+      strategy: {
+        id: strategy.id,
+        isPositionOpen: strategy.isPositionOpen,
+        stats: strategy.stats
+      }
     });
   } catch (err) {
     res.status(500).json({ ok: false, error: err.message });
@@ -317,42 +305,38 @@ app.post('/webhook', requireWebhookAuth, async (req, res) => {
     return res.status(400).json({ error: 'Valid positive numeric price is required' });
   }
 
-  let stateDirty = evaluateTrailingStops(price);
+  let stateDirty = evaluateTrailingStops(strategy, price);
+  let status = 'TICK_ONLY';
 
-  if (action === 'BUY') {
+  if (strategy.isPositionOpen) {
+    status = action ? 'IGNORED_POSITION_OPEN' : 'TICK_ONLY';
+  } else if (action === 'BUY') {
     signalState.consecutiveBuyCount += 1;
     signalState.consecutiveSellCount = 0;
     stateDirty = true;
+    status = 'BUY_STREAK_UPDATED';
 
-    for (const strat of activeStrategies) {
-      if (strat.isPositionOpen && strat.position?.type === 'SHORT') {
-        closeStrategyPosition(strat, price, 'REVERSAL_TO_BUY');
-      }
-      if (!strat.isPositionOpen) {
-        await openStrategyPosition(strat, 'LONG', price);
-      }
+    if (signalState.consecutiveBuyCount >= REQUIRED_CONSECUTIVE_SIGNALS) {
+      signalState.consecutiveBuyCount = 0;
+      signalState.consecutiveSellCount = 0;
+      await openStrategyPosition(strategy, 'LONG', price);
+      status = 'OPENED_LONG';
     }
   } else if (action === 'SELL') {
     signalState.consecutiveSellCount += 1;
     signalState.consecutiveBuyCount = 0;
     stateDirty = true;
+    status = 'SELL_STREAK_UPDATED';
 
-    for (const strat of activeStrategies) {
-      if (strat.isPositionOpen && strat.position?.type === 'LONG') {
-        closeStrategyPosition(strat, price, 'REVERSAL_TO_SELL');
-      }
-      if (!strat.isPositionOpen) {
-        await openStrategyPosition(strat, 'SHORT', price);
-      }
+    if (signalState.consecutiveSellCount >= REQUIRED_CONSECUTIVE_SIGNALS) {
+      signalState.consecutiveBuyCount = 0;
+      signalState.consecutiveSellCount = 0;
+      await openStrategyPosition(strategy, 'SHORT', price);
+      status = 'OPENED_SHORT';
     }
   } else if (action === 'CLOSE') {
-    for (const strat of activeStrategies) {
-      if (strat.isPositionOpen) {
-        closeStrategyPosition(strat, price, 'WEBHOOK_CLOSE');
-        stateDirty = true;
-      }
-    }
-  } else if (action !== null) {
+    status = 'IGNORED_NO_CLOSE_EXIT';
+  } else if (req.body?.action !== undefined && req.body?.action !== null) {
     return res.status(400).json({ error: 'Unsupported action' });
   }
 
@@ -362,20 +346,23 @@ app.post('/webhook', requireWebhookAuth, async (req, res) => {
     ok: true,
     price,
     action: action || 'TICK_ONLY',
+    status,
     signalState,
-    activeStrategies
+    strategy
   });
 });
 
 app.post('/reset', requireWebhookAuth, (_req, res) => {
   signalState = { consecutiveBuyCount: 0, consecutiveSellCount: 0 };
-  activeStrategies = structuredClone(DEFAULT_STRATEGIES);
+  strategy = structuredClone(DEFAULT_STRATEGY);
   saveState();
-  res.json({ ok: true, signalState, activeStrategies });
+  res.json({ ok: true, signalState, strategy });
 });
 
 loadState();
 
 app.listen(PORT, () => {
-  console.log(`[Bot] Listening on port ${PORT} | LiveSwap: ${LIVE_SWAP_ENABLED}`);
+  console.log(
+    `[Bot] Listening on port ${PORT} | Strategy: ${strategy.id} | StreakReq: ${REQUIRED_CONSECUTIVE_SIGNALS} | LiveSwap: ${LIVE_SWAP_ENABLED}`
+  );
 });
