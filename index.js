@@ -126,7 +126,6 @@ function loadBurnerKeypair() {
   return Keypair.fromSecretKey(Uint8Array.from(secretArray));
 }
 
-// Optional Jupiter Swap API v2 execution helper (spot swaps only; disabled unless LIVE_SWAP_ENABLED=true)
 async function executeJupiterSwapV2({ inputMint, outputMint, amountRaw }) {
   if (!LIVE_SWAP_ENABLED) {
     return { simulated: true };
@@ -202,4 +201,181 @@ async function openStrategyPosition(strat, direction, currentPrice) {
     try {
       const result = await executeJupiterSwapV2({
         inputMint: process.env.INPUT_MINT,
-        outputMint
+        outputMint: process.env.OUTPUT_MINT,
+        amountRaw: process.env.SWAP_AMOUNT_RAW
+      });
+      console.log(`[${strat.id}] Jupiter swap executed:`, JSON.stringify(result));
+    } catch (err) {
+      console.error(`[${strat.id}] Jupiter swap failed:`, err.message);
+    }
+  }
+}
+function closeStrategyPosition(strat, exitPrice, reason) {
+  const pos = strat.position;
+  if (!strat.isPositionOpen || !pos) return;
+
+  const rawMovePct =
+    pos.type === 'LONG'
+      ? (exitPrice - pos.entryPrice) / pos.entryPrice
+      : (pos.entryPrice - exitPrice) / pos.entryPrice;
+  const leveragedPnlPct = rawMovePct * strat.leverage * 100;
+
+  strat.stats.totalTrades += 1;
+  if (leveragedPnlPct > 0) strat.stats.wins += 1;
+  strat.stats.totalPnlPct = Number((strat.stats.totalPnlPct + leveragedPnlPct).toFixed(2));
+
+  console.log(
+    `[${strat.id}] Closed ${pos.type} (${reason}) | Entry: $${pos.entryPrice} | Exit: $${exitPrice} | PnL: ${leveragedPnlPct.toFixed(2)}%`
+  );
+
+  strat.isPositionOpen = false;
+  strat.position = null;
+}
+
+function evaluateTrailingStops(currentPrice) {
+  let changed = false;
+
+  for (const strat of activeStrategies) {
+    if (!strat.isPositionOpen || !strat.position) continue;
+    const pos = strat.position;
+
+    if (pos.type === 'LONG') {
+      pos.highestPriceSeen = Math.max(pos.highestPriceSeen, currentPrice);
+      const gainRatio = (pos.highestPriceSeen - pos.entryPrice) / pos.entryPrice;
+      const leveragedGainPct = gainRatio * strat.leverage;
+
+      if (leveragedGainPct >= strat.trailActivationPct) {
+        const lockRatio = Math.max(0, (leveragedGainPct - strat.trailLockOffsetPct) / strat.leverage);
+        const candidateStop = pos.entryPrice * (1 + lockRatio);
+        if (candidateStop > pos.currentStopLoss) {
+          pos.currentStopLoss = candidateStop;
+          changed = true;
+        }
+      }
+
+      if (currentPrice <= pos.currentStopLoss) {
+        closeStrategyPosition(strat, currentPrice, 'TRAILING_OR_INITIAL_STOP');
+        changed = true;
+      }
+    } else {
+      pos.lowestPriceSeen = Math.min(pos.lowestPriceSeen, currentPrice);
+      const gainRatio = (pos.entryPrice - pos.lowestPriceSeen) / pos.entryPrice;
+      const leveragedGainPct = gainRatio * strat.leverage;
+
+      if (leveragedGainPct >= strat.trailActivationPct) {
+        const lockRatio = Math.max(0, (leveragedGainPct - strat.trailLockOffsetPct) / strat.leverage);
+        const candidateStop = pos.entryPrice * (1 - lockRatio);
+        if (candidateStop < pos.currentStopLoss) {
+          pos.currentStopLoss = candidateStop;
+          changed = true;
+        }
+      }
+
+      if (currentPrice >= pos.currentStopLoss) {
+        closeStrategyPosition(strat, currentPrice, 'TRAILING_OR_INITIAL_STOP');
+        changed = true;
+      }
+    }
+  }
+
+  return changed;
+}
+
+function normalizeAction(rawAction) {
+  if (typeof rawAction !== 'string') return null;
+  const upper = rawAction.trim().toUpperCase();
+  if (['BUY', 'LONG', 'ENTER_LONG'].includes(upper)) return 'BUY';
+  if (['SELL', 'SHORT', 'ENTER_SHORT'].includes(upper)) return 'SELL';
+  if (['CLOSE', 'EXIT', 'FLAT'].includes(upper)) return 'CLOSE';
+  return null;
+}
+
+app.get('/health', async (_req, res) => {
+  try {
+    const slot = await connection.getSlot();
+    res.json({
+      ok: true,
+      slot,
+      liveSwapEnabled: LIVE_SWAP_ENABLED,
+      stateFile: STATE_FILE,
+      strategies: activeStrategies.map((s) => ({
+        id: s.id,
+        isPositionOpen: s.isPositionOpen,
+        stats: s.stats
+      }))
+    });
+  } catch (err) {
+    res.status(500).json({ ok: false, error: err.message });
+  }
+});
+
+app.post('/webhook', requireWebhookAuth, async (req, res) => {
+  const price = parsePositivePrice(req.body?.price);
+  const action = normalizeAction(req.body?.action);
+
+  if (!price) {
+    return res.status(400).json({ error: 'Valid positive numeric price is required' });
+  }
+
+  let stateDirty = evaluateTrailingStops(price);
+
+  if (action === 'BUY') {
+    signalState.consecutiveBuyCount += 1;
+    signalState.consecutiveSellCount = 0;
+    stateDirty = true;
+
+    for (const strat of activeStrategies) {
+      if (strat.isPositionOpen && strat.position?.type === 'SHORT') {
+        closeStrategyPosition(strat, price, 'REVERSAL_TO_BUY');
+      }
+      if (!strat.isPositionOpen) {
+        await openStrategyPosition(strat, 'LONG', price);
+      }
+    }
+  } else if (action === 'SELL') {
+    signalState.consecutiveSellCount += 1;
+    signalState.consecutiveBuyCount = 0;
+    stateDirty = true;
+
+    for (const strat of activeStrategies) {
+      if (strat.isPositionOpen && strat.position?.type === 'LONG') {
+        closeStrategyPosition(strat, price, 'REVERSAL_TO_SELL');
+      }
+      if (!strat.isPositionOpen) {
+        await openStrategyPosition(strat, 'SHORT', price);
+      }
+    }
+  } else if (action === 'CLOSE') {
+    for (const strat of activeStrategies) {
+      if (strat.isPositionOpen) {
+        closeStrategyPosition(strat, price, 'WEBHOOK_CLOSE');
+        stateDirty = true;
+      }
+    }
+  } else if (action !== null) {
+    return res.status(400).json({ error: 'Unsupported action' });
+  }
+
+  if (stateDirty) saveState();
+
+  return res.json({
+    ok: true,
+    price,
+    action: action || 'TICK_ONLY',
+    signalState,
+    activeStrategies
+  });
+});
+
+app.post('/reset', requireWebhookAuth, (_req, res) => {
+  signalState = { consecutiveBuyCount: 0, consecutiveSellCount: 0 };
+  activeStrategies = structuredClone(DEFAULT_STRATEGIES);
+  saveState();
+  res.json({ ok: true, signalState, activeStrategies });
+});
+
+loadState();
+
+app.listen(PORT, () => {
+  console.log(`[Bot] Listening on port ${PORT} | LiveSwap: ${LIVE_SWAP_ENABLED}`);
+});
